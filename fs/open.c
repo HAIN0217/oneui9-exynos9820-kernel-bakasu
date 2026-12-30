@@ -1219,6 +1219,58 @@ SYSCALL_DEFINE1(close, unsigned int, fd)
 }
 EXPORT_SYMBOL(sys_close);
 
+/* HAIN: backport of close_range(2) (Linux 5.9/5.11) for Android 17 bionic posix_spawn */
+#define HAIN_CLOSE_RANGE_UNSHARE	(1U << 1)
+#define HAIN_CLOSE_RANGE_CLOEXEC	(1U << 2)
+SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
+		unsigned int, flags)
+{
+	struct files_struct *files = current->files;
+	struct fdtable *fdt;
+	unsigned int n;
+
+	if (flags & ~(HAIN_CLOSE_RANGE_UNSHARE | HAIN_CLOSE_RANGE_CLOEXEC))
+		return -EINVAL;
+	if (fd > max_fd)
+		return -EINVAL;
+	if (flags & HAIN_CLOSE_RANGE_UNSHARE) {
+		int err = unshare_files(&files);
+		if (err)
+			return err;
+		if (files)
+			put_files_struct(files);
+		files = current->files;
+	}
+
+	if (flags & HAIN_CLOSE_RANGE_CLOEXEC) {
+		spin_lock(&files->file_lock);
+		fdt = files_fdtable(files);
+		if (fd < fdt->max_fds) {
+			n = min(max_fd, fdt->max_fds - 1);
+			for (; fd <= n; fd++)
+				__set_bit(fd, fdt->close_on_exec);
+		}
+		spin_unlock(&files->file_lock);
+		return 0;
+	}
+
+	for (;;) {
+		rcu_read_lock();
+		n = files_fdtable(files)->max_fds;
+		rcu_read_unlock();
+		if (fd >= n)
+			break;
+		n = min(max_fd, n - 1);
+		for (; fd <= n; fd++) {
+			__close_fd(files, fd);
+			cond_resched();
+		}
+		if (fd > max_fd || fd == 0)
+			break;
+	}
+	return 0;
+}
+
 /*
  * This routine simulates a hangup on the tty, to arrange that users
  * are given clean terminals at login time.
