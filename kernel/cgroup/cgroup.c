@@ -6236,6 +6236,8 @@ void cgroup_sk_clone(struct sock_cgroup_data *skcd)
 		 * Don't use cgroup_get_live().
 		 */
 		cgroup_get(sock_cgroup_ptr(skcd));
+		/* HAIN: upstream ad0f75e5f57c - balance cgroup_bpf_put() in cgroup_sk_free() */
+		cgroup_bpf_get(sock_cgroup_ptr(skcd));
 	}
 }
 
