@@ -168,8 +168,13 @@ echo "-----------------------------------------------"
 # Build dtb
 if [[ "$SOC" == "exynos9820" ]]; then
     echo "Building common exynos9820 Device Tree Blob Image..."
+    # Korean S10/S10+: the T-DMB tuner is described in the dtb
+    case $MODEL in
+        beyond1lte|beyond2lte) DTCONFIG=exynos9820-tdmb ;;
+        *) DTCONFIG=exynos9820 ;;
+    esac
     echo "-----------------------------------------------"
-    ./toolchain/mkdtimg cfg_create build/out/$MODEL/dtb.img build/dtconfigs/exynos9820.cfg -d out/arch/arm64/boot/dts/exynos
+    ./toolchain/mkdtimg cfg_create build/out/$MODEL/dtb.img build/dtconfigs/$DTCONFIG.cfg -d out/arch/arm64/boot/dts/exynos
 fi
 
 if [[ "$SOC" == "exynos9825" ]]; then

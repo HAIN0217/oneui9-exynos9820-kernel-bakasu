@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 dtb-y += exynos/exynos9820.dtb
+dtb-y += exynos/exynos9820-tdmb.dtb
 dtb-y += exynos/exynos9825.dtb
 dtb-y += exynos/exynos9825-r.dtb
 
