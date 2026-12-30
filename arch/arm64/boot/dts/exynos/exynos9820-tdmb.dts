@@ -2,6 +2,11 @@
 /*
  * exynos9820.dts with the T-DMB tuner of the Korean S10/S10+ boards.
  * The S10 5G gets the same nodes from its dtbo.
+ *
+ * T-DMB nodes taken from exynos9820-beyondlte_kor-tdmb-19.dtsi
+ * Copyright (c) 2012-2014, The Linux Foundation. All rights reserved.
+ *
+ * Modified by HN0217 (2026-12): moved from an overlay to the base dtb.
  */
 
 #include "exynos9820.dts"

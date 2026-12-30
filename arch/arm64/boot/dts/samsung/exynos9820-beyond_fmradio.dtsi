@@ -1,5 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* RTC6213N FM radio, taken from exynos9820-beyond1lte_eur_open_20.dts */
+/*
+ * RTC6213N FM radio, taken from exynos9820-beyond1lte_eur_open_20.dts
+ * Copyright (c) 2018 Samsung Electronics Co., Ltd.
+ *		http://www.samsung.com
+ *
+ * Modified by HN0217 (2026-12): radio_vol table.
+ */
 
 &pinctrl_0 {
 	fm_int: fm-int {
