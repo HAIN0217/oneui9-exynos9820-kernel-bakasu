@@ -211,6 +211,9 @@ struct ffs_data {
 		wait_queue_head_t		waitq;
 	} ev; /* the whole structure, P: ev.waitq.lock */
 
+	/* Stalls a setup request that user space never picked up */
+	struct delayed_work		setup_timeout;
+
 	/* Flags */
 	unsigned long			flags;
 #define FFS_FL_CALL_CLOSED_CALLBACK 0

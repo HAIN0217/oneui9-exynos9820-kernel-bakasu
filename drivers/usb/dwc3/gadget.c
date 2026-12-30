@@ -1978,6 +1978,99 @@ static void dwc3_gadget_disable_irq(struct dwc3 *dwc)
 	dwc3_writel(dwc->regs, DWC3_DEVTEN, 0x00);
 }
 
+/*
+ * Bumped whenever pending events are acknowledged outside of the event
+ * handler, so that a handler which dropped dwc->lock in the middle of its
+ * loop knows the rest of its events are gone.
+ */
+static unsigned int dwc3_event_drain_seq;
+
+/* Acknowledge everything in the event buffer. Called with dwc->lock held. */
+static void dwc3_gadget_drain_events(struct dwc3 *dwc)
+{
+	struct dwc3_event_buffer	*evt = dwc->ev_buf;
+	u32				count;
+
+	if (!evt)
+		return;
+
+	count = dwc3_readl(dwc->regs, DWC3_GEVNTCOUNT(0));
+	count &= DWC3_GEVNTCOUNT_MASK;
+	if (!count)
+		return;
+
+	evt->lpos = (evt->lpos + count) % DWC3_EVENT_BUFFERS_SIZE;
+	dwc3_writel(dwc->regs, DWC3_GEVNTCOUNT(0), count);
+	dwc3_event_drain_seq++;
+}
+
+/*
+ * Stop everything which keeps the controller from halting. Device-initiated
+ * disconnect needs all active transfers ended before Run/Stop is cleared.
+ * Called with dwc->lock held; the lock is dropped while ep0 requests are
+ * given back, so the other endpoints are handled last.
+ */
+static void dwc3_gadget_quiesce(struct dwc3 *dwc)
+{
+	u32	epnum;
+
+	__dwc3_gadget_ep_disable(dwc->eps[1]);
+	__dwc3_gadget_ep_disable(dwc->eps[0]);
+
+	for (epnum = 2; epnum < DWC3_ENDPOINTS_NUM; epnum++) {
+		struct dwc3_ep *dep = dwc->eps[epnum];
+
+		if (!dep || !(dep->flags & DWC3_EP_ENABLED))
+			continue;
+
+		dwc3_stop_active_transfer(dwc, epnum, true);
+	}
+}
+
+/*
+ * Reset the device side when it does not halt or does not take endpoint
+ * commands. CSFTRST clears most global registers, so put back the ones
+ * dwc3_core_init() has set up. Called with dwc->lock held.
+ */
+static int dwc3_gadget_recover(struct dwc3 *dwc)
+{
+	static const u32 regs[] = {
+		DWC3_GSBUSCFG0, DWC3_GSBUSCFG1, DWC3_GTXTHRCFG,
+		DWC3_GRXTHRCFG, DWC3_GUCTL1, DWC3_GUCTL, DWC3_GUCTL2,
+		DWC3_GUCTL3, DWC3_GFLADJ, DWC3_LLUCTL, DWC3_LSKIPFREQ,
+	};
+	u32	saved[ARRAY_SIZE(regs)];
+	int	nregs = ARRAY_SIZE(regs);
+	int	retries = 10000;
+	int	i;
+
+	/* the last two exist only where dwc3_core_config() touches them */
+	if (dwc->revision <= DWC3_USB31_REVISION_120A)
+		nregs -= 2;
+
+	for (i = 0; i < nregs; i++)
+		saved[i] = dwc3_readl(dwc->regs, regs[i]);
+
+	dwc3_writel(dwc->regs, DWC3_DCTL, DWC3_DCTL_CSFTRST);
+	while (dwc3_readl(dwc->regs, DWC3_DCTL) & DWC3_DCTL_CSFTRST) {
+		if (!--retries) {
+			dev_err(dwc->dev, "gadget recover: reset timed out\n");
+			return -ETIMEDOUT;
+		}
+		udelay(1);
+	}
+
+	for (i = 0; i < nregs; i++)
+		dwc3_writel(dwc->regs, regs[i], saved[i]);
+
+	dwc3_event_buffers_setup(dwc);
+	dwc3_event_drain_seq++;
+
+	dev_info(dwc->dev, "gadget recover: reset done, DSTS: 0x%x\n",
+			dwc3_readl(dwc->regs, DWC3_DSTS));
+	return 0;
+}
+
 static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on, int suspend)
 {
 	u32			reg;
@@ -1991,6 +2084,16 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on, int suspend)
 	reg = dwc3_readl(dwc->regs, DWC3_DCTL);
 	if (is_on) {
 		ret = dwc3_udc_init(dwc);
+		if (ret) {
+			dev_err(dwc->dev, "udc init failed (%d), recovering\n",
+					ret);
+			__dwc3_gadget_ep_disable(dwc->eps[1]);
+			__dwc3_gadget_ep_disable(dwc->eps[0]);
+			ret = dwc3_gadget_recover(dwc);
+			if (!ret)
+				ret = dwc3_udc_init(dwc);
+			reg = dwc3_readl(dwc->regs, DWC3_DCTL);
+		}
 		if (ret) {
 			dev_err(dwc->dev, "failed to reinitialize udc\n");
 			return ret;
@@ -2018,7 +2121,9 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on, int suspend)
 		dwc->pullups_connected = true;
 	} else {
 		dwc3_gadget_link_state_print(dwc, "STOP");
+		dwc->pullups_connected = false;
 		dwc3_gadget_disable_irq(dwc);
+		dwc3_gadget_quiesce(dwc);
 		reg = dwc3_readl(dwc->regs, DWC3_DCTL);
 		reg &= ~DWC3_DCTL_ULSTCHNGREQ_MASK;
 		reg |= DWC3_DCTL_ULSTCHNGREQ(0x5);
@@ -2028,14 +2133,19 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on, int suspend)
 
 		if (dwc->has_hibernation && !suspend)
 			reg &= ~DWC3_DCTL_KEEP_CONNECT;
-
-		dwc->pullups_connected = false;
 	}
 
 	dwc3_writel(dwc->regs, DWC3_DCTL, reg);
 
-	if (!is_on)
-		mdelay(50);
+	if (!is_on) {
+		int	i;
+
+		/* the controller only halts once its events are acknowledged */
+		for (i = 0; i < 50; i++) {
+			dwc3_gadget_drain_events(dwc);
+			mdelay(1);
+		}
+	}
 
 	do {
 		reg = dwc3_readl(dwc->regs, DWC3_DSTS);
@@ -2043,6 +2153,7 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on, int suspend)
 			if (!(reg & DWC3_DSTS_DEVCTRLHLT))
 				break;
 		} else {
+			dwc3_gadget_drain_events(dwc);
 			if (reg & DWC3_DSTS_DEVCTRLHLT)
 				break;
 		}
@@ -2074,10 +2185,10 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on, int suspend)
 				return -ETIMEDOUT;
 			}
 
-			/* Do nothing in DCTL stop timeout */
 			dev_err(dwc->dev,
 				"gadget DCTL stop timeout, DSTS: 0x%x\n",
 				reg);
+			dwc3_gadget_recover(dwc);
 			goto good;
 		}
 		udelay(1);
@@ -3747,6 +3858,7 @@ static irqreturn_t dwc3_process_event_buf(struct dwc3_event_buffer *evt)
 {
 	struct dwc3 *dwc = evt->dwc;
 	irqreturn_t ret = IRQ_NONE;
+	unsigned int seq = dwc3_event_drain_seq;
 	int left;
 	u32 reg;
 
@@ -3768,6 +3880,10 @@ static irqreturn_t dwc3_process_event_buf(struct dwc3_event_buffer *evt)
 		event.raw = *(u32 *) (evt->buf + evt->lpos);
 
 		dwc3_process_event_entry(dwc, &event);
+
+		/* events were acknowledged while the lock was dropped */
+		if (seq != dwc3_event_drain_seq)
+			break;
 
 		/*
 		 * FIXME we wrap around correctly to the next entry as

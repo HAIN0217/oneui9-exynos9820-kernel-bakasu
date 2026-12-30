@@ -271,6 +271,11 @@ int __dwc3_gadget_ep0_set_halt(struct usb_ep *ep, int value)
 	struct dwc3_ep			*dep = to_dwc3_ep(ep);
 	struct dwc3			*dwc = dep->dwc;
 
+	/* Already waiting for the next SETUP: there is nothing to stall */
+	if (dwc->ep0state == EP0_SETUP_PHASE &&
+	    (dwc->eps[0]->flags & DWC3_EP_BUSY))
+		return 0;
+
 	dwc3_ep0_stall_and_restart(dwc);
 
 	return 0;
@@ -296,6 +301,14 @@ void dwc3_ep0_out_start(struct dwc3 *dwc)
 	int				ret;
 
 	complete(&dwc->ep0_in_setup);
+
+	/*
+	 * A control transfer always starts at the first TRB. An aborted data
+	 * stage can leave a chained TRB behind, and the next SETUP TRB would
+	 * then be written where the controller never looks.
+	 */
+	dwc->eps[0]->trb_enqueue = 0;
+	dwc->eps[1]->trb_enqueue = 0;
 
 	dep = dwc->eps[0];
 	dwc3_ep0_prepare_one_trb(dep, dwc->ep0_trb_addr, 8,

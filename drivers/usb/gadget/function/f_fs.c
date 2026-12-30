@@ -1677,6 +1677,41 @@ static void ffs_data_closed(struct ffs_data *ffs)
 	ffs_data_put(ffs);
 }
 
+/*
+ * User space may keep ep0 open without reading it (the MTP server only starts
+ * after the first unlock). A setup request left in the event queue keeps the
+ * control pipe busy, and the host then stops talking to the whole device.
+ * Drop such a request and stall it, so the host can carry on.
+ */
+#define FFS_SETUP_TIMEOUT	msecs_to_jiffies(2000)
+
+static void ffs_setup_timeout_work(struct work_struct *work)
+{
+	struct ffs_data *ffs = container_of(to_delayed_work(work),
+					    struct ffs_data, setup_timeout);
+	struct usb_ctrlrequest setup;
+	unsigned int i, n = 0;
+	bool stale = false;
+
+	spin_lock_irq(&ffs->ev.waitq.lock);
+	for (i = 0; i < ffs->ev.count; i++) {
+		if (ffs->ev.types[i] == FUNCTIONFS_SETUP)
+			stale = true;
+		else
+			ffs->ev.types[n++] = ffs->ev.types[i];
+	}
+	ffs->ev.count = n;
+	setup = ffs->ev.setup;
+	spin_unlock_irq(&ffs->ev.waitq.lock);
+
+	if (!stale || !ffs->gadget)
+		return;
+
+	pr_info("usb: ffs %s: setup %02x.%02x not answered, stall\n",
+		ffs->dev_name, setup.bRequestType, setup.bRequest);
+	usb_ep_set_halt(ffs->gadget->ep0);
+}
+
 static struct ffs_data *ffs_data_new(const char *dev_name)
 {
 	struct ffs_data *ffs = kzalloc(sizeof *ffs, GFP_KERNEL);
@@ -1699,6 +1734,7 @@ static struct ffs_data *ffs_data_new(const char *dev_name)
 	init_waitqueue_head(&ffs->ev.waitq);
 	init_waitqueue_head(&ffs->wait);
 	init_completion(&ffs->ep0req_completion);
+	INIT_DELAYED_WORK(&ffs->setup_timeout, ffs_setup_timeout_work);
 
 	/* XXX REVISIT need to update it in some places, or do we? */
 	ffs->ev.can_stall = 1;
@@ -1815,6 +1851,7 @@ static void functionfs_unbind(struct ffs_data *ffs)
 	ENTER();
 
 	if (!WARN_ON(!ffs->gadget)) {
+		cancel_delayed_work_sync(&ffs->setup_timeout);
 		/* dequeue before freeing ep0req */
 		usb_ep_dequeue(ffs->gadget->ep0, ffs->ep0req);
 		mutex_lock(&ffs->mutex);
@@ -3308,6 +3345,7 @@ static int ffs_func_setup(struct usb_function *f,
 	ffs->ev.setup = *creq;
 	ffs->ev.setup.wIndex = cpu_to_le16(ret);
 	__ffs_event_add(ffs, FUNCTIONFS_SETUP);
+	mod_delayed_work(system_wq, &ffs->setup_timeout, FFS_SETUP_TIMEOUT);
 	spin_unlock_irqrestore(&ffs->ev.waitq.lock, flags);
 
 	return ffs->ev.setup.wLength == 0 ? USB_GADGET_DELAYED_STATUS : 0;
