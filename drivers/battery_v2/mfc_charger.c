@@ -2943,6 +2943,12 @@ static int mfc_chg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_MAX ... POWER_SUPPLY_EXT_PROP_MAX:
 		switch (ext_psp) {
 		case POWER_SUPPLY_EXT_PROP_WIRELESS_OP_FREQ:
+			/* HAIN: chip is unpowered without a pad; skip i2c NACK storm */
+			if (!charger->wc_w_state && !charger->pdata->is_charging &&
+			    !charger->pdata->ic_on_mode) {
+				val->intval = 0;
+				break;
+			}
 			val->intval = mfc_get_adc(charger, MFC_ADC_OP_FRQ);
 			pr_info("%s: Operating FQ %dkHz\n", __func__, val->intval);
 			break;
